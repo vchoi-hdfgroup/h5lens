@@ -852,17 +852,34 @@ member files, and an external link's candidate paths.
 
 **The plugin gate.** Denying a plugin takes more than refusing a fresh load,
 because a non-core filter may already be registered or cached. The gate
-therefore:
+separates two permissions — **running** a non-core filter, and **loading** a
+filter plugin from disk — and:
 
-- identifies **core** filters by the library's own **built-in implementations**,
-  not by filter ID or the mutable registration table, so a non-core filter
-  cannot be disguised as core;
-- checks the policy when the pipeline would **engage** a non-core filter for a
-  read or write, again immediately **before the filter callback runs**, and
-  **before any plugin search or load** — so a denial causes no filesystem
-  search, no library load, and no plugin code to run; and
-- keeps cached plugins identifiable by origin, so a denying file cannot reach
-  **cached** external code through the registry.
+- identifies **core** filters by the library's own **built-in implementations**
+  — the filter functions compiled into libhdf5 — not by filter ID or the mutable
+  registration table, so a non-core filter cannot be disguised as core. The ID
+  is not enough: in a library built without deflate (ID 1) or szip (ID 4), a
+  plugin can register under that ID, because the library's internal registration
+  accepts reserved IDs that `H5Zregister` refuses;
+- governs **running** with the policy alone: it is checked when the pipeline
+  would engage a non-core filter for a read or write, and again immediately
+  **before each of the filter's callbacks** (`can_apply`, `set_local`, and the
+  filter itself) runs — whether the filter was loaded for this read, cached from
+  an earlier load, or registered by the application;
+- allows **loading** only when the policy would let the filter run *and* the
+  existing controls allow the load (below), and checks the policy **before any
+  plugin search or load** — so a denial causes no filesystem search, no library
+  load, and no plugin code to run;
+- records each non-core filter's **origin** — registered by the application, or
+  loaded from a plugin, and from which file — for the policy-denial error and
+  detectability. The decision does not depend on it: a **cached** plugin is
+  non-core like any other, so a denying file cannot reach it through the
+  registry; and
+- keeps a denial a **hard error even for an optional filter**
+  (`H5Z_FLAG_OPTIONAL`). libhdf5 skips an optional filter it cannot find, and
+  writes the chunk without it; a denied filter is never treated as missing, so
+  the operation fails with the policy-denial error instead of storing data
+  unfiltered.
   Example [A.4.3](#ex-a43) shows a cached plugin being denied.
 
 Every filter that is not one of the library's built-in implementations is
@@ -904,16 +921,20 @@ dispatch instead:
 Example [A.4.5](#ex-a45) works through a replaced external-link class.
 
 **Composition with existing controls.** The policy composes with the library's
-existing plugin controls as an **intersection**, never an override: the effective
-permission is the policy *and* the H5PL loading-state mask *and*
-`HDF5_PLUGIN_PRELOAD` *and* any build-time signature requirement. Each of the
-policy's three plugin controls meets the mask bit for the same kind of plugin:
-filters with `H5PL_FILTER_PLUGIN`, VOL connectors with `H5PL_VOL_PLUGIN`, and
-VFDs with `H5PL_VFD_PLUGIN`. A policy can only *tighten* an existing
-restriction, never relax it — in particular, no profile can re-enable loading
-that `HDF5_PLUGIN_PRELOAD` has disabled.
+existing plugin controls as an **intersection**, never an override: **loading**
+a plugin needs the policy *and* the H5PL loading-state mask *and*
+`HDF5_PLUGIN_PRELOAD` *and* any build-time signature requirement to allow it.
+Each of the policy's three plugin controls meets the mask bit for the same kind
+of plugin: filters with `H5PL_FILTER_PLUGIN`, VOL connectors with
+`H5PL_VOL_PLUGIN`, and VFDs with `H5PL_VFD_PLUGIN`. A policy can only *tighten*
+an existing restriction, never relax it — in particular, no profile can
+re-enable loading that `HDF5_PLUGIN_PRELOAD` has disabled.
 (`HDF5_PLUGIN_PRELOAD` is the existing, coarse, process-global deny that this
-per-file, per-action policy refines.)
+per-file, per-action policy refines.) The existing controls govern loading only:
+libhdf5 consults them only when it would load a plugin, so a filter already
+registered — by `H5Zregister`, or by an earlier load in the process — runs
+without them. Whether a registered non-core filter runs is decided by the policy
+alone.
 For VOL connector and VFD plugins the controls act at different moments. Such a
 plugin is loaded before any file is opened — when the application registers it
 or sets it on a FAPL by name or value, or when the library reads
@@ -1418,10 +1439,13 @@ propagation — are noted as such and sequenced accordingly in Section 4.3.
    deferred extensions (following symlinks, Windows path rules, object-store
    namespaces) are out of scope here (Section 5.3).
 5. **The plugin gate.** Identify core filters by the library's own built-in
-   implementations (not by filter ID or the registration table); keep cached
-   plugins identifiable by origin; and gate at each point a non-core filter could
-   be loaded or invoked (Section 3.4), so a denial runs no plugin code. This is the
-   self-contained piece the prior H5PL proposal already works out.
+   implementations (not by filter ID or the registration table); record each
+   non-core filter's origin (application or plugin file) for reporting; check
+   the policy before a non-core filter is engaged and before each of its
+   callbacks runs, however it was registered, and before any plugin search or
+   load (Section 3.4), so a denial runs no plugin code; and keep a denial a hard
+   error for a filter marked `H5Z_FLAG_OPTIONAL`, never a skipped filter. This
+   is the self-contained piece the prior H5PL proposal already works out.
    Gate links at link-class dispatch: recognize the built-in external-link class
    by its implementation, not by link type, and check it as an external link
    before its traversal; check any other class as a user-defined link class
@@ -1450,10 +1474,11 @@ propagation — are noted as such and sequenced accordingly in Section 4.3.
    that treats a failed open as a missing file, so it never becomes "not found"
    or fill values; and deny if the policy cannot be evaluated (Section 3.4,
    requirement 5).
-8. **Composition with existing plugin controls.** Compute the effective plugin
-   permission as the intersection of the policy with `HDF5_PLUGIN_PRELOAD` and
-   `H5PLset_loading_state`, so the policy can only tighten, never relax, what those
-   already allow (Section 3.4).
+8. **Composition with existing plugin controls.** Allow a plugin load only when
+   the policy, `HDF5_PLUGIN_PRELOAD`, and `H5PLset_loading_state` all allow it,
+   so the policy can only tighten, never relax, what those already allow; leave
+   running a registered filter to the policy, as those controls do not govern it
+   (Section 3.4).
 9. **Detectability queries.** Implement the per-object and per-file, lightweight
    and full crossing queries (Section 3.5) over the metadata the library already
    parses, performing no crossing and running no link-class callback. Report
@@ -1642,9 +1667,17 @@ ship with the increment that adds the control. The suite covers:
     has closed; and a reference access property list with a different policy set
     makes following it fail (Example [A.5.7](#ex-a57));
   - the cached-plugin back door: a denying file cannot reuse a plugin that an
-    earlier file loaded (Example [A.4.3](#ex-a43)); and
+    earlier file loaded (Example [A.4.3](#ex-a43));
   - a non-core filter: denied under a denying profile, loaded under an allowing
-    one (Example [A.4.1](#ex-a41)); and
+    one (Example [A.4.1](#ex-a41));
+  - with `H5PL_FILTER_PLUGIN` cleared, a filter registered with `H5Zregister`
+    and a plugin cached from an earlier load: each runs when the policy allows
+    dynamic filters and is denied when it does not, and an unregistered one is
+    not loaded (Examples [A.4.1](#ex-a41) and [A.4.4](#ex-a44));
+  - a denied filter marked `H5Z_FLAG_OPTIONAL`: a write fails with the
+    policy-denial error, and no chunk is written without the filter;
+  - in a library built without deflate, a plugin registered as filter 1 is
+    treated as non-core and denied under `strict`; and
   - a link of a user-defined class, and a link of type 64 after `H5Lregister`
     replaced the external-link class: under `strict`, following, deleting,
     copying, or moving it fails with the policy-denial error before the class's
@@ -1765,7 +1798,7 @@ ship with the increment that adds the control. The suite covers:
   - agree with what enforcement would do.
 - **Composition tests.** With the existing plugin controls (Section 3.4;
   Examples [A.4.1](#ex-a41) and [A.4.2](#ex-a42)):
-  - the policy intersects correctly with `HDF5_PLUGIN_PRELOAD` and
+  - for loads, the policy intersects correctly with `HDF5_PLUGIN_PRELOAD` and
     `H5PLset_loading_state`; and
   - a permissive profile cannot re-enable what those disable.
 - **Differential testing against libhdf5.** Comparing policy-on with policy-off
@@ -2541,28 +2574,34 @@ H5Pset_policy_value(fapl, &v);
 
 | Action | What happens | Where it is decided |
 | --- | --- | --- |
-| Read a Zstd-compressed dataset | the filter plugin is found, loaded, and run | filter pipeline, when the filter is engaged |
-| Open with a VOL connector plugin (for example, named by `HDF5_VOL_CONNECTOR`) | the open fails before the connector's file-open callback runs; the plugin was loaded at library startup | pre-snapshot, during `H5Fopen` |
-| Open with a VFD plugin | the open fails before the driver's open runs; the plugin was loaded when it was set on the FAPL | pre-snapshot, during `H5Fopen` |
-| Follow an external link | refused | link traversal |
+| Read a Zstd-compressed dataset | allowed (`allow_dynamic_filters` is 1): the filter plugin is found, loaded, and run | filter pipeline, when the filter is engaged |
+| Open with a VOL connector plugin (for example, named by `HDF5_VOL_CONNECTOR`) | refused (`allow_vol_plugins` is 0): the open fails before the connector's file-open callback runs; the plugin was loaded at library startup | pre-snapshot, during `H5Fopen` |
+| Open with a VFD plugin | refused (`allow_vfd_plugins` is 0): the open fails before the driver's open runs; the plugin was loaded when it was set on the FAPL | pre-snapshot, during `H5Fopen` |
+| Follow an external link | refused (`allow_external_links` is 0) | link traversal |
 
 A deployment that uses a VFD plugin of its own can also set
 `v.allow_vfd_plugins = 1` without allowing VOL connector plugins (Sections 2.2
 and 3.4).
 
-**Result.** The policy controls each kind of plugin separately, and each meets the
-existing `H5PLset_loading_state` mask bit for the same kind. If the process has
-cleared `H5PL_FILTER_PLUGIN` from that mask, the Zstd read is still refused,
-because the effective permission is the intersection (Section 3.4).
+**Result.** The policy controls each kind of plugin separately, and each meets
+the existing `H5PLset_loading_state` mask bit for the same kind. If the process
+has cleared `H5PL_FILTER_PLUGIN` from that mask, no Zstd plugin can be
+**loaded**, so the read fails — unless Zstd is already registered, by the
+application or an earlier load in the process; then it runs, because this policy
+allows dynamic filters and the mask governs only loading (Section 3.4; Example
+[A.4.4](#ex-a44)).
 
 #### <a id="ex-a42"></a>A.4.2 `HDF5_PLUGIN_PRELOAD` still wins
 
 A process runs with `HDF5_PLUGIN_PRELOAD=::`, which disables plugin loading
-process-wide. It opens a file under `legacy` and reads a Zstd-compressed dataset.
+process-wide. It opens a file under `legacy` and reads a Zstd-compressed
+dataset; Zstd is not registered.
 
 **Result.** The read fails as it does today, because the Zstd plugin cannot be
 loaded. `legacy` allows plugins, but a policy only tightens the existing
-controls: it never re-enables what they disable (Section 3.4).
+controls: it never re-enables what they disable (Section 3.4). Had the
+application registered Zstd itself, the read would succeed, as it does today:
+`HDF5_PLUGIN_PRELOAD` stops loading, not a registered filter.
 
 #### <a id="ex-a43"></a>A.4.3 A cached plugin is not a back door
 
@@ -2576,7 +2615,7 @@ In one process, the application:
 **Result.** The second read is **denied**, even though the plugin's code is
 already in memory and no load would be needed. The gate is checked when the
 pipeline would use a non-core filter and again just before its callback runs,
-not only at load time, and a cached plugin stays identifiable by origin. A
+not only at load time, and a cached plugin is non-core like any other. A
 denying file therefore cannot reach external code that another file brought in
 (Section 3.4).
 
@@ -2589,10 +2628,13 @@ from disk. A dataset compressed with LZF is read under `strict`.
 filters, so it is non-core whatever its origin, and `strict` denies every
 non-core filter (Section 3.4). An application that needs it has two remedies:
 
-- allow dynamic filters for the files that need it, as in Example [A.4.1](#ex-a41). To allow
-  the registered LZF filter while still loading no plugin from disk, the process
-  can also clear `H5PL_FILTER_PLUGIN` from the `H5PLset_loading_state` mask: the
-  registered filter runs, and no new plugin is searched for; or
+- allow dynamic filters for the files that need it, as in Example
+  [A.4.1](#ex-a41). To allow the registered LZF filter while still loading no
+  plugin from disk, the process can also clear `H5PL_FILTER_PLUGIN` from the
+  `H5PLset_loading_state` mask, which governs only loading: the registered
+  filter runs because the policy allows dynamic filters, and no new plugin is
+  searched for. A plugin loaded earlier in the process is registered too, so
+  under the same policy it would also run; or
 - build the codec into the library, which makes it core (Section 5.1).
 
 #### <a id="ex-a45"></a>A.4.5 A replaced external-link class
