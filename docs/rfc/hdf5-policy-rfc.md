@@ -450,24 +450,39 @@ declaration about *this* open, not a property of the bytes. `H5Fget_access_plist
 returns a FAPL carrying the resolved policy, so an application can audit the live
 configuration of an open file.
 
-**Opening the same file more than once.** When a process opens a file that is
-already open, HDF5 may share one underlying file state between the opens, and the
+**Opening the same file more than once.** Here a **reopen** is a second open of
+a file that is already open — by `H5Fopen`, or by the library itself when it
+follows an external link, a VDS mapping, or an external reference. A reopen that
+libhdf5 recognizes shares one underlying file state with the first open, and the
 policy lives in that shared state. The rule is fail-safe and simple: a reopen
 must declare the **same policy** as the one already in force, and a conflicting
 request **fails with a clear error** before the reopen joins the shared state
-(Section 4.1).
-This prevents a later, more permissive
-open from bypassing the policy already applied, and avoids a later open silently
-changing the rules for an earlier one. `H5Fget_access_plist` reports the policy
-in force. (Two opens count as "the same file" exactly when the library already
-shares one file state between them; the rule applies whenever that sharing
-happens.) Two policies are the same when their values are equal field by field,
-compared after each is resolved at open, so a reopen with no policy set matches
-a file opened under the library default (Section 3.3). An allowed prefix is the
-one field compared differently: the two opens must resolve it to the same
-directory, whatever the prefix text (Section 3.4).
-Example [A.5.1](#ex-a51) shows the rule, and Example [A.2.5](#ex-a25) shows how to inspect a file
-under one policy and then reopen it under another.
+(Section 4.1). This prevents a later, more permissive open from bypassing the
+policy already applied, and avoids a later open silently changing the rules for
+an earlier one. `H5Fget_access_plist` reports the policy in force. Two policies
+are the same when their values are equal field by field, compared after each is
+resolved at open, so a reopen with no policy set matches a file opened under the
+library default (Section 3.3). An allowed prefix is the one field compared
+differently: the two opens must resolve it to the same directory, whatever the
+prefix text (Section 3.4).
+
+**Which opens count as the same file.** Two opens share one file state exactly
+when the file driver's `cmp` callback reports that they are the same file, and
+the rule applies whenever that sharing happens. Opens through different drivers
+never share, and neither do two opens through a driver without `cmp` (in libhdf5
+today: mpio, mirror, and onion), for which libhdf5 already leaves it to the
+application not to open one file twice. Such opens are not reopens: each gets
+its own file state, governed by its own policy, so neither can loosen the
+other's — just as opening a copy of the file under another policy loosens
+nothing.
+
+**`H5Freopen` is not a reopen in this sense.** It takes an open file identifier,
+not a name and a FAPL, and opens nothing: the new identifier uses the existing
+file state, so it is governed by the policy already in force, and there is
+nothing to compare. The same holds for `H5Freopen_async`.
+
+Example [A.5.1](#ex-a51) shows the rule, and Example [A.2.5](#ex-a25) shows how
+to inspect a file under one policy and then reopen it under another.
 
 ### 3.3 The policy value
 
@@ -1306,13 +1321,22 @@ Example [A.5.4](#ex-a54) shows two opens denied before the snapshot exists.
 Two consequences follow for opens that are not a simple first open:
 
 - **Reopening an already-open file.** The library finds that a file is already
-  open only after `H5FD_open`, when it searches for an existing shared state.
-  The match-or-fail rule (Section 3.2) is applied then: the incoming resolved
-  policy is compared with the one in the shared state before the reopen joins
-  it, and on a mismatch the new driver handle is closed and the open fails. This
-  is safe because everything opened before the comparison was named by the
-  application and passed the incoming policy's own gates, and a reopen does not
-  read the superblock again, so nothing the file chose has run.
+  open only after the driver has opened it. With a driver that has a `cmp`
+  callback, libhdf5 first opens the file tentatively, without the create,
+  truncate, and exclusive flags; if that open fails, it opens the file with the
+  requested flags. It then compares the new driver handle with each open file's,
+  by calling the driver's `cmp`. If no open file matches and the flags differed,
+  it closes the tentative handle and opens the file again with the requested
+  flags. All of these steps run under the **incoming** policy: its VFD gate, its
+  multi-driver member checks, and its held directory, resolved before the first
+  driver open. The match-or-fail rule (Section 3.2) is applied when an existing
+  shared state is found: the incoming resolved policy is compared with the one
+  in that state before the reopen joins it, and on a mismatch the new driver
+  handle is closed and the open fails. This is safe because everything opened
+  before the comparison was named by the application and passed the incoming
+  policy's own gates, and a reopen does not read the superblock again, so
+  nothing the file chose has run. `H5Freopen` opens nothing, so none of these
+  steps apply to it (Section 3.2).
 - **Files opened through a file.** When a permitted action opens a child file
   (an external-link target or a VDS source), the child's own early gates — its
   VOL connector and its VFD — also fire before the child's snapshot exists.
@@ -1403,8 +1427,9 @@ propagation — are noted as such and sequenced accordingly in Section 4.3.
    state and is consulted at the action site, an **asynchronous operation is
    governed when it runs — even if the call that queued it has already returned.**
    Apply the match-or-fail rule when the same file is opened more than once:
-   after the driver open, when the library finds the existing shared state, and
-   before the reopen joins it (Sections 3.2 and 4.1).
+   after the driver open, when the driver's `cmp` finds the existing shared
+   state, and before the reopen joins it; `H5Freopen` keeps the policy already
+   in force (Sections 3.2 and 4.1).
 3. **The per-action chokepoints.** Insert the "consult the policy in force, then
    allow or deny" check at each of the nine action sites in the Section 3.4
    table — external storage, VDS, external links, external references,
@@ -1761,7 +1786,11 @@ ship with the increment that adds the control. The suite covers:
     refuses fails the open before that member is opened, also with `relax`
     (Example [A.3.6](#ex-a36));
   - a reopen under a different policy fails before it joins the shared state,
-    and its new driver handle is closed (Example [A.5.1](#ex-a51)); and
+    and every driver handle it opened is closed (Example [A.5.1](#ex-a51));
+  - through a driver without `cmp`, two opens of one file under different
+    policies both succeed, and each enforces its own policy;
+  - an identifier from `H5Freopen` is governed by the policy already in force;
+    and
   - for a child opened through an external link or a VDS, the child's own
     connector and VFD gates are governed by the parent's policy.
 - **VOL capability-flag tests.** For a non-native connector (Section 4.1;
@@ -2691,12 +2720,18 @@ hid_t f2 = H5Fopen("data.h5", H5F_ACC_RDONLY, fapl_b);   /* fails */
 opens would share one file state, and the policy lives in that state. Allowing
 the reopen would either let `legacy` bypass the `strict` policy already applied,
 or silently change the rules for `f1`. A second open with the same policy
-succeeds. The same rule applies when the library, not the application, makes the
-second open. For example, if `other.h5` is opened under `legacy` and has an
-external link to `data.h5`, following that link while `f1` is still open fails
-the same way: the linked open carries `other.h5`'s policy, `legacy`, which does
-not match the `strict` policy already in force for `data.h5` (Sections 3.2, 3.4,
-and 4.1).
+succeeds. This assumes a driver that can tell the two opens are the same file,
+such as the default sec2 driver; through mpio, which cannot, both opens succeed,
+each under its own policy (Section 3.2). `H5Freopen(f1)` also succeeds, and the
+new identifier is governed by `strict`. The same rule applies when the library,
+not the application, makes the second open. For example, if `other.h5` is opened
+under `legacy` and has an external link to `data.h5`, opening `other.h5`
+succeeds, but following the link while `f1` is still open — for example, by
+`H5Dopen2` on a path through it — fails the same way: the linked open carries
+`other.h5`'s policy, `legacy`, which does not match the `strict` policy already
+in force for `data.h5` (Sections 3.2, 3.4, and 4.1). Only an open made while the
+file is already open is compared: once `f1` is closed, following the link opens
+`data.h5` afresh under `legacy`.
 
 #### <a id="ex-a52"></a>A.5.2 A restricted action moved one hop away
 
