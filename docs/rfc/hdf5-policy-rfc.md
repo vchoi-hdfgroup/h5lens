@@ -216,7 +216,10 @@ operation. It also covers one action the file does not choose but the policy
 still controls: opening the file through a VOL connector or VFD loaded as a
 plugin. The application or its environment selects such a plugin; the policy
 decides whether this file may be opened through it. These are the actions
-inventoried in Section 2.2.
+inventoried in Section 2.2. The policy applies to every reference reached from
+the file, including references the application wrote itself: the library sees
+only the name stored in the file, so it cannot tell the two apart (Example
+[A.2.8](#ex-a28)).
 
 **Out of scope** (deliberately excluded; several recur in Further
 considerations):
@@ -252,13 +255,10 @@ considerations):
   many gigabytes when decompressed (a decompression bomb). Guarding against this
   is a distinct axis — resource budgets and quotas — from authorizing
   trust-boundary actions, and belongs to a separate mechanism.
-- **Creating files.** An application's own deliberate use of these features when
-  it creates a file — external storage, VDS mappings, or links it sets itself —
-  is its own choice, and this RFC does not restrict it. What this RFC governs is
-  the file's influence: when an application reads *or writes* a file whose
-  references it did not create, the gates of Section 3.4 apply to both
-  (Example [A.2.8](#ex-a28)). The application expresses its own choice through the policy
-  it selects: under `strict`, even its own external storage is denied.
+- **Creating references.** Calls that only record a reference
+  (`H5Pset_external`, `H5Pset_virtual`, `H5Lcreate_external`) are not gated.
+  They write a name into the file and open nothing. The gate applies when the
+  library follows the reference (Section 3.4).
 
 ### 2.2 The controls inventory
 
@@ -2393,11 +2393,19 @@ the read case of Example [A.2.1](#ex-a21) with the direction reversed, and it is
 same way. Writing into a VDS works the same way, because a write to a virtual
 dataset writes into its source files.
 
-By contrast, an application that creates its own file and calls
-`H5Pset_external(dcpl, "/data/raw.bin", 0, size)` chose that path itself, which
-this RFC leaves to it (Section 2.1). It writes under `legacy`, or under a custom
-value that allows external storage. Under `strict`, even that write is denied,
-because the application chose to deny every action (Sections 2.1 and 3.4).
+The policy applies the same way to a path the application chose itself (Section
+2.1). An application creates its own file and calls
+`H5Pset_external(dcpl, "/data/raw.bin", 0, size)`, then `H5Dcreate2` and
+`H5Dwrite`. What happens depends only on the policy of the FAPL it passed to
+`H5Fcreate`:
+
+| Policy | What happens |
+|---|---|
+| any policy | `H5Dcreate2` succeeds: it only records the name |
+| `legacy` | `H5Dwrite` opens `/data/raw.bin`, creating it if missing, as today |
+| `confined`, root `/data` | `H5Dwrite` succeeds: the file is under the root, so it is opened, or created if missing, through the walk |
+| `confined`, root `/data`, a symbolic link planted at `/data/raw.bin` | `H5Dwrite` is refused, and the link's target is not opened (`O_CREAT \| O_NOFOLLOW`, Section 3.4, "Creating a file") |
+| `strict` | `H5Dwrite` is denied, even though the application chose the path |
 
 ### A.3 Path confinement
 
