@@ -604,27 +604,59 @@ not authorization. Every field it exposes is a control the library actually
 enforces.
 
 **Versioned and self-describing.** The value begins with `version` and
-`struct_size`, which the caller sets to the layout it compiled against. This lets
-the value gain fields in a later release without breaking binaries built against
-an earlier one: the library reads that preamble, honors the fields the caller's
-version defines, and defaults the rest. A value from a *newer* layout than the
-library understands is rejected, because the library cannot honor fields it does
-not know (Section 4.3).
+`struct_size`, which the caller sets to the layout it compiled against. This
+lets the value gain fields in a later release without breaking binaries built
+against an earlier one: the library reads that preamble, honors the fields the
+caller's version defines, and fills in the rest as described below. A value from
+a *newer* layout than the library understands is rejected, because the library
+cannot honor fields it does not know (Section 4.3).
+
+**The binary contract.** The policy value and the support result (Section 4.3)
+follow the same rules, so that a program built against one release keeps working
+with another:
+
+- **Checked preamble.** `version` must be at least 1 and no newer than the
+  library's, and `struct_size` must be at least the size of that version's
+  layout; otherwise the call fails and changes nothing.
+- **Bounded access.** The library reads, and a getter writes, only the fields
+  that fit within `struct_size`; it never touches the caller's memory beyond it.
+- **Only 0 or 1.** Each `allow_*` field is a `uint8_t` holding 0 (deny) or 1
+  (allow), and a setter rejects any other value rather than guessing, which
+  catches uninitialized memory and bytes written by a language binding. The
+  support result uses `uint8_t` flags the same way.
+- **All or nothing.** A setter that fails leaves the FAPL exactly as it was,
+  with the same policy and the same prefix; a getter that fails allocates
+  nothing.
+- **Fields the caller does not know.** When a later release adds an action, a
+  value from an older layout does not set its field. The library then allows the
+  new action only if the value allows every action the caller's layout defines,
+  and denies it otherwise, so an older `legacy` value stays `legacy` and an
+  older `strict` value stays `strict`.
 
 **The prefix string is copied, never borrowed.** Setting a policy, with
 `H5Pset_policy_profile` (for `confined`) or `H5Pset_policy_value`, copies the
 prefix string into the FAPL, so the caller may free or reuse its buffer as soon
 as the call returns. The FAPL owns its copy: `H5Pcopy` duplicates it and
-`H5Pclose` frees it. The file's snapshot takes its own copy at open
-(Section 4.1), so it never refers to FAPL memory. `H5Pget_policy_value` returns
-the prefix as a newly allocated string that the caller frees with
-`H5free_memory`, or `NULL` when there is none — the same convention as
-`H5Pget_class_name`. Prefixes in FAPLs are compared as text: the tidied text
-stored when the prefix was set (Section 3.4), never by pointer and without
-following symbolic links, so `/tmp/job17` and `/private/tmp/job17` are different
-prefixes in two FAPLs. For the reopen rule, what is compared is the directory
-each open resolves its prefix to, and there those two are the same (Sections 3.2
-and 3.4). Example [A.1.3](#ex-a13) traces each copy of the prefix.
+`H5Pclose` frees it. The file's snapshot takes its own copy at open (Section
+4.1), so it never refers to FAPL memory. Prefixes in FAPLs are compared as text:
+the tidied text stored when the prefix was set (Section 3.4), never by pointer
+and without following symbolic links, so `/tmp/job17` and `/private/tmp/job17`
+are different prefixes in two FAPLs. For the reopen rule, what is compared is
+the directory each open resolves its prefix to, and there those two are the same
+(Sections 3.2 and 3.4). Example [A.1.3](#ex-a13) traces each copy of the prefix.
+
+**Reading the prefix back.** The getter returns the prefix through its own
+output argument. A caller declares `char *prefix` and passes its address:
+`H5Pget_policy_value(fapl, &value, &prefix)`. The getter sets the variable
+`prefix` to a newly allocated copy that the caller frees with `H5free_memory`,
+as with `H5Pget_class_name`, and points `value.allowed_path_prefix` at the same
+string, so the value can be passed straight back to a setter. When the policy
+has no prefix, there is nothing to copy: the getter allocates nothing and sets
+`prefix` to `NULL`. The field stays `const char *` because it only borrows the
+string: the caller frees it once, through `prefix`, with no cast. The address
+passed as the third argument must not be `NULL`: with nowhere to hand over the
+copy, the getter would have to return the value without its prefix, and setting
+that value again would silently drop a `confined` policy's confinement.
 
 **A prefix in a custom value.** A custom value may set `allowed_path_prefix` or
 leave it `NULL`. A prefix that is empty, relative, or on the deny list is
@@ -654,15 +686,17 @@ hid_t tmp = H5Pcreate(H5P_FILE_ACCESS);              /* scratch FAPL */
 H5Pset_policy_profile(tmp, H5_POLICY_LEGACY, NULL);  /* the preset to start from */
 H5_policy_value_t policy = { .version = H5_POLICY_VERSION,
                             .struct_size = sizeof(policy) };
-H5Pget_policy_value(tmp, &policy);   /* legacy's value */
+char *prefix = NULL;                 /* the variable starts empty */
+H5Pget_policy_value(tmp, &policy, &prefix);   /* legacy's value; no prefix */
 policy.allow_external_storage = 0;   /* deny external storage ... */
 policy.allow_external_links   = 0;   /* ... and external links   */
 H5Pset_policy_value(fapl, &policy);
+H5free_memory(prefix);               /* NULL here: frees nothing */
 H5Pclose(tmp);
 ```
 
-Starting from `confined` works the same way; the value read back then carries an
-allocated copy of the root, which the caller frees with `H5free_memory`. A FAPL
+Starting from `confined` works the same way; the root then comes back in
+`prefix`, an allocated copy that the caller frees with `H5free_memory`. A FAPL
 with no policy set also works as the starting point: its value is the library
 default's, today `legacy`'s. Setting `legacy` explicitly, as above, keeps the
 starting point fixed if the library default ever changes. Example
@@ -675,8 +709,8 @@ starting point fixed if the library default ever changes. Example
   `H5Pget_policy_profile` reports how the policy was set: one of those three
   names, `H5_POLICY_CUSTOM`, or `H5_POLICY_UNSET` when none is set.
 - **by value** — `H5Pset_policy_value(fapl, &value)` sets any value;
-  `H5Pget_policy_value` returns the effective fields, whichever way the policy was
-  set.
+  `H5Pget_policy_value(fapl, &value, &prefix)` returns the effective fields,
+  whichever way the policy was set, and the prefix as an allocated copy.
 
 You never set `H5_POLICY_CUSTOM`; it is an *output* only. Setting a value makes
 the policy custom, so `H5Pget_policy_profile` then reports `H5_POLICY_CUSTOM` —
@@ -1185,7 +1219,7 @@ names are illustrative.
 | `H5Pset_policy_profile(fapl, profile, root)` | sets a named profile on a FAPL: `legacy`, `strict`, or `confined`, which requires `root` | 3.3 |
 | `H5Pget_policy_profile(fapl, &profile)` | reports how the FAPL's policy was set: a preset's name, `H5_POLICY_CUSTOM`, or `H5_POLICY_UNSET` when none is set | 3.3 |
 | `H5Pset_policy_value(fapl, &value)` | sets a custom value on a FAPL | 3.3 |
-| `H5Pget_policy_value(fapl, &value)` | returns the FAPL's effective value, whichever way it was set | 3.3 |
+| `H5Pget_policy_value(fapl, &value, &prefix)` | returns the FAPL's effective value, whichever way it was set, and the prefix as an allocated copy the caller frees with `H5free_memory` | 3.3 |
 | `H5get_policy_support(&support)` | reports which increments of this RFC the running library provides; a library-level call, since it takes no FAPL | 4.3 |
 | `H5Oget_crossing_status`, `H5Fget_crossing_status` | answer, for an object or the whole file, whether it declares any trust-boundary crossing (tri-state) | 3.5 |
 | `H5Oiterate_crossings`, `H5Fiterate_crossings` | call an application callback for each crossing an object or the whole file declares, with its target as stored | 3.5 |
@@ -1196,7 +1230,7 @@ It also adds these types, flag, and errors:
 | --- | --- | --- |
 | `H5_policy_profile_t` | the profile enum: `LEGACY`, `CONFINED`, `STRICT`, the output marker `CUSTOM`, and `UNSET` for no policy set | 3.3 |
 | `H5_policy_value_t` | the policy value: nine allow/deny fields and an allowed prefix | 3.3 |
-| `H5_policy_support_t` | what the support query returns: one flag per increment | 4.3 |
+| `H5_policy_support_t` | what the support query returns: a 0/1 flag per increment, and one for the platform's directory-relative open | 4.3 |
 | `H5_crossing_t`, and the tri-state result | what the crossing callback receives, and what the lightweight queries return | 3.5 |
 | `H5VL_CAP_FLAG_POLICY_ENFORCEMENT` | a VOL capability flag: the connector enforces the policy it receives | 4.1 |
 | the policy-denial error | raised when a crossing is denied | 3.4 |
@@ -1415,9 +1449,12 @@ propagation — are noted as such and sequenced accordingly in Section 4.3.
    (Section 3.3), the FAPL property that carries them, the set/get functions (by
    name, where `confined` requires its root, and by value),
    and the detectability queries (Section 3.5) — plus validation of a custom
-   value, so a malformed value is rejected before any file I/O, and ownership of
-   the prefix string: copied on set, duplicated by `H5Pcopy`, freed by
-   `H5Pclose`, and copied again into the snapshot (Section 3.3).
+   value, so a malformed value (a bad preamble, or an `allow_*` field other than
+   0 or 1) is rejected before any file I/O and leaves the FAPL unchanged; the
+   rest of the binary contract (bounded access, and the default for a field an
+   older layout lacks); and ownership of the prefix string: copied on set,
+   duplicated by `H5Pcopy`, freed by `H5Pclose`, copied again into the snapshot,
+   and returned by the getter through its own output argument (Section 3.3).
 2. **Resolution and snapshot.** On entry to `H5Fopen` / `H5Fcreate`, resolve and
    validate the policy from the incoming FAPL once, and use that value for every
    gate that fires during the open. When the file's shared state is created, copy
@@ -1509,7 +1546,8 @@ propagation — are noted as such and sequenced accordingly in Section 4.3.
    parses, performing no crossing and running no link-class callback. Report
    each target as stored; walk the file as `H5Ovisit` does, each object once,
    following only hard links; and let the policy-denial error carry the refused
-   target, so a refused open still reports what it refused.
+   target, so a refused open still reports what it refused. Deliver the queries
+   in increment 1 (Section 4.3).
 10. **The VOL policy-enforcement capability flag.** Add a new flag to the
     existing VOL capability flags (illustratively
     `H5VL_CAP_FLAG_POLICY_ENFORCEMENT`), set it in the native connector, and
@@ -1568,15 +1606,16 @@ property-list one, because the answer describes the library, not any FAPL:
 typedef struct {
     unsigned version;          /* caller sets to the layout it compiled against */
     size_t   struct_size;
-    bool     deny_gates;       /* increment 1: every action can be denied; the deny
-                                  list applies */
-    bool     path_confinement; /* increment 2: an allowed prefix can be set, and
+    uint8_t  deny_gates;       /* increment 1: every action can be denied,
+                                  the deny list applies, and the crossing
+                                  queries (Section 3.5) are available */
+    uint8_t  path_confinement; /* increment 2: an allowed prefix can be set, and
                                   multi-driver members allowed under a
                                   restrictive policy */
-    bool     propagation;      /* increment 3: the policy carried into external-link
-                                  targets, VDS sources, and external-reference
-                                  targets */
-    bool     confined_open;    /* the platform has the directory-relative open
+    uint8_t  propagation;      /* increment 3: the policy carried into
+                                  external-link targets, VDS sources, and
+                                  external-reference targets */
+    uint8_t  confined_open;    /* the platform has the directory-relative open
                                   the walk needs (Section 3.4) */
 } H5_policy_support_t;
 
@@ -1585,16 +1624,15 @@ H5_policy_support_t support = { .version = H5_POLICY_VERSION,
 H5get_policy_support(&support);
 ```
 
-The first three fields are true when the release contains that increment (the
-table below). `confined_open` is true when the platform provides the
-directory-relative open, as detected when the library is built; where it is
-false (Windows today), no policy that allows a file reference under restriction
-is accepted, so `path_confinement` and `propagation` are false too, whatever the
+Each field is 0 or 1. The first three are 1 when the release contains that
+increment (the table below). `confined_open` is 1 when the platform provides the
+directory-relative open, as detected when the library is built; where it is 0
+(Windows today), no policy that allows a file reference under restriction is
+accepted, so `path_confinement` and `propagation` are 0 too, whatever the
 release contains. In a release with increment 1 only, on Linux or macOS, the
-result is `true`, `false`, `false`, `true`, so an application wanting `confined`
-can fall back to `strict` instead of handling the unsupported-policy error.
-`version` and `struct_size` work as in the policy value (Section 3.3), so a
-later release can add fields.
+result is 1, 0, 0, 1, so an application wanting `confined` can fall back to
+`strict` instead of handling the unsupported-policy error. The struct follows
+the binary contract of Section 3.3, so a later release can add fields.
 Example [A.6.1](#ex-a61) shows what an increment-1 release accepts and rejects.
 
 **Deny first, then allow under restriction.** Denying an action is the simple
@@ -1615,7 +1653,7 @@ policy waits for increment 2. The increments follow that split:
 
 | Increment | Adds | Policies the library then accepts |
 | --- | --- | --- |
-| 1 | the end-to-end seam (FAPL → resolution → snapshot → chokepoint → error → composition); a **deny gate** for each of the nine actions; the **deny list**, and **the walk** from `/` for external storage with no allowed prefix; the VOL policy-enforcement capability flag; the unsupported-policy check and the support query | `legacy`, `strict`, and custom values that allow or deny each action outright — provided external links, VDS, external references, and multi-driver members are denied whenever anything is restricted, and no allowed prefix is set |
+| 1 | the end-to-end seam (FAPL → resolution → snapshot → chokepoint → error → composition); a **deny gate** for each of the nine actions; the **deny list**, and **the walk** from `/` for external storage with no allowed prefix; the VOL policy-enforcement capability flag; the unsupported-policy check and the support query; the **detectability queries** (Section 3.5) | `legacy`, `strict`, and custom values that allow or deny each action outright — provided external links, VDS, external references, and multi-driver members are denied whenever anything is restricted, and no allowed prefix is set |
 | 2 | **the allowed prefix** for external storage and multi-driver member files: matching, the held prefix directory, and the walk from it; the driver's **directory-relative open** | adds custom values with an allowed prefix, and multi-driver members allowed with or without one (external links, VDS, and external references still denied whenever anything is restricted) |
 | 3 | **trust propagation** into external-link targets, VDS sources, and external-reference targets, with path confinement of those targets, and the source file's access mode for reference targets | adds `confined` and every remaining custom value — the full policy space |
 
@@ -1767,8 +1805,18 @@ ship with the increment that adds the control. The suite covers:
     it (Example [A.1.1](#ex-a11));
   - freeing or overwriting the caller's prefix buffer after set, and closing the
     FAPL after open, changes nothing; `H5Pcopy` yields an independent copy; and
-    the string from `H5Pget_policy_value` is freed with `H5free_memory` (Example
-    [A.1.3](#ex-a13)); and
+    the prefix from `H5Pget_policy_value` comes back through its `prefix`
+    argument, is the string `allowed_path_prefix` points to, and is freed with
+    `H5free_memory` with no cast (Example [A.1.3](#ex-a13));
+  - the getter fails when its third argument is `NULL`;
+  - a value with an `allow_*` field other than 0 or 1, a `version` of 0 or newer
+    than the library's, or a `struct_size` too small for its `version` is
+    rejected, and the FAPL keeps its previous policy and prefix;
+  - neither getter, `H5Pget_policy_value` nor `H5get_policy_support`, writes
+    past the caller's `struct_size`;
+  - a value from an older layout, set on a library with a field that layout
+    lacks, gets that action allowed if the value allows every action it defines,
+    and denied otherwise; and
   - none of this leaks or reads freed memory under a memory checker.
 - **Open-time enforcement tests.** During the open (Section 4.1):
   - before any shared state exists, a policy that denies the action refuses a
@@ -1811,7 +1859,8 @@ ship with the increment that adds the control. The suite covers:
   - a value from a newer layout is rejected;
   - from increment 1, a restrictive value that allows a file-reference action
     with no prefix refuses paths on the deny list and symbolic links;
-  - the support query agrees with what the library accepts; and
+  - the support query agrees with what the library accepts, and the crossing
+    queries work from increment 1; and
   - every policy the library does accept is fully enforced, including across
     external links and VDS.
 - **Detectability tests.** The crossing queries (Section 3.5; Example [A.2.4](#ex-a24)):
@@ -1853,9 +1902,10 @@ Each new public function and type requires a **reference-manual entry**:
 - **FAPL policy calls** — `H5Pset_policy_profile` / `H5Pget_policy_profile` (by
   name) and `H5Pset_policy_value` / `H5Pget_policy_value` (by value). The entries
   state that `H5Pset_policy_profile` takes a root for `confined` only and rejects
-  `H5_POLICY_CUSTOM`, that `H5_POLICY_UNSET` means no policy is set, and the
-  prefix string's ownership: copied on set, and returned as an allocated copy
-  the caller frees with `H5free_memory`.
+  `H5_POLICY_CUSTOM`, that `H5_POLICY_UNSET` means no policy is set, the binary
+  contract (Section 3.3), and the prefix string's ownership: copied on set, and
+  returned through the getter's own `prefix` argument as an allocated copy the
+  caller frees with `H5free_memory`.
 - **Detectability queries** — `H5Oiterate_crossings` and `H5Fiterate_crossings`
   (full, by callback), and `H5Oget_crossing_status` and `H5Fget_crossing_status`
   (tri-state). The entries state that targets are reported as stored, not
@@ -2057,9 +2107,11 @@ H5Pset_policy_profile(fapl, H5_POLICY_STRICT, NULL);
 H5Pget_policy_profile(fapl, &p);            /* p == H5_POLICY_STRICT */
 
 H5_policy_value_t v = { .version = H5_POLICY_VERSION, .struct_size = sizeof(v) };
-H5Pget_policy_value(fapl, &v);              /* strict's value: all denied */
+char *prefix = NULL;                        /* the variable starts empty */
+H5Pget_policy_value(fapl, &v, &prefix);     /* strict's value: all denied */
 H5Pset_policy_value(fapl, &v);              /* the FAPL now records H5_POLICY_CUSTOM */
 H5Pget_policy_profile(fapl, &p);            /* p == H5_POLICY_CUSTOM */
+H5free_memory(prefix);                      /* NULL here: frees nothing */
 ```
 
 **Result.** The getter reports how the policy was set, so its answer changes at
@@ -2102,12 +2154,14 @@ hid_t tmp = H5Pcreate(H5P_FILE_ACCESS);
 H5Pset_policy_profile(tmp, H5_POLICY_CONFINED, "/srv/jobs/17");
 
 H5_policy_value_t v = { .version = H5_POLICY_VERSION, .struct_size = sizeof(v) };
-H5Pget_policy_value(tmp, &v);              /* v.allowed_path_prefix is an allocated copy */
-v.allow_dynamic_filters = 1;               /* also allow non-core filters */
-H5Pset_policy_value(fapl, &v);             /* copies the prefix again */
+char *prefix = NULL;                    /* the variable starts empty */
+H5Pget_policy_value(tmp, &v, &prefix);  /* prefix owns a copy of the root; */
+                                        /* v.allowed_path_prefix points to it */
+v.allow_dynamic_filters = 1;            /* also allow non-core filters */
+H5Pset_policy_value(fapl, &v);          /* copies the prefix again */
 
-H5free_memory((void *)v.allowed_path_prefix);  /* frees the caller's copy */
-v.allowed_path_prefix = NULL;              /* v no longer owns a prefix: don't reuse it */
+H5free_memory(prefix);                  /* frees the caller's copy: no cast */
+v.allowed_path_prefix = NULL;           /* it pointed to the freed copy */
 H5Pclose(tmp);
 ```
 
@@ -2131,7 +2185,8 @@ H5Pclose(fapl2);
 **Result.** The file stays confined under `/srv/jobs/17` for its lifetime. No
 step reads freed memory or leaks: the caller's buffer, each FAPL, and the
 file's snapshot each hold their own copy. A prefix read back with
-`H5Pget_policy_value` is freed with `H5free_memory` (Section 3.3).
+`H5Pget_policy_value` comes back through its `prefix` argument and is freed with
+`H5free_memory`, with no cast (Section 3.3).
 
 ### A.2 Enforcement at the crossing
 
@@ -2423,7 +2478,8 @@ An application allows external storage but sets no prefix:
 ```c
 H5_policy_value_t v = { .version = H5_POLICY_VERSION, .struct_size = sizeof(v) };
 H5Pset_policy_profile(tmp, H5_POLICY_STRICT, NULL);
-H5Pget_policy_value(tmp, &v);              /* start from strict (Example A.1.2) */
+char *prefix = NULL;                   /* strict has no prefix: stays NULL */
+H5Pget_policy_value(tmp, &v, &prefix); /* start from strict (Example A.1.2) */
 v.allow_external_storage = 1;              /* allowed, unconfined */
 H5Pset_policy_value(fapl, &v);
 ```
@@ -2520,7 +2576,8 @@ only under its job directory, and lets missing members be skipped:
 
 ```c
 H5Pset_policy_profile(tmp, H5_POLICY_STRICT, NULL);
-H5Pget_policy_value(tmp, &v);               /* start from strict (Example A.1.2) */
+char *prefix = NULL;                   /* strict has no prefix: stays NULL */
+H5Pget_policy_value(tmp, &v, &prefix); /* start from strict (Example A.1.2) */
 v.allow_multi_members = 1;
 v.allowed_path_prefix = "/srv/jobs/17";
 H5Pset_policy_value(fapl, &v);
@@ -2596,7 +2653,8 @@ does not want a file's I/O to go through a VOL connector or VFD plugin:
 ```c
 H5_policy_value_t v = { .version = H5_POLICY_VERSION, .struct_size = sizeof(v) };
 H5Pset_policy_profile(tmp, H5_POLICY_STRICT, NULL);
-H5Pget_policy_value(tmp, &v);              /* start from strict (Example A.1.2) */
+char *prefix = NULL;                   /* strict has no prefix: stays NULL */
+H5Pget_policy_value(tmp, &v, &prefix); /* start from strict (Example A.1.2) */
 v.allow_dynamic_filters = 1;
 H5Pset_policy_value(fapl, &v);
 ```
@@ -2743,7 +2801,8 @@ and a dataset in the child uses external storage at `/etc/passwd`.
 ```c
 H5_policy_value_t v = { .version = H5_POLICY_VERSION, .struct_size = sizeof(v) };
 H5Pset_policy_profile(tmp, H5_POLICY_STRICT, NULL);
-H5Pget_policy_value(tmp, &v);              /* start from strict (Example A.1.2) */
+char *prefix = NULL;                   /* strict has no prefix: stays NULL */
+H5Pget_policy_value(tmp, &v, &prefix); /* start from strict (Example A.1.2) */
 v.allow_external_links = 1;
 v.allowed_path_prefix  = "/srv/jobs/17";
 H5Pset_policy_value(fapl, &v);
@@ -2949,8 +3008,8 @@ An application can ask first, and choose a policy the release accepts:
 H5_policy_support_t support = { .version = H5_POLICY_VERSION,
                                 .struct_size = sizeof(support) };
 H5get_policy_support(&support);
-/* deny_gates == true, path_confinement == false, propagation == false,
-   confined_open == true on Linux or macOS */
+/* deny_gates == 1, path_confinement == 0, propagation == 0,
+   confined_open == 1 on Linux or macOS */
 
 if (support.path_confinement && support.propagation)
     H5Pset_policy_profile(fapl, H5_POLICY_CONFINED, "/srv/jobs/17");
